@@ -1,0 +1,1081 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="真机预览">
+<!-- manifest omitted on GitHub Pages -->
+<title>真机预览</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+    overscroll-behavior: none; -webkit-text-size-adjust: 100%;
+    font-family: -apple-system, "PingFang SC", sans-serif; color: #1d1d1f; }
+  /* 画布高度用 100dvh：跟随浏览器/微信工具栏收起展开动态变化，可见区域即画布区域，
+     设计稿不会被底栏压住、也不会留出空档；不支持 dvh 的老内核自动回退 100vh。
+     背景保持纯黑（用户要求）：设计稿宽度不满屏时周围为黑色衬托 */
+  #stage { position: fixed; left: 0; top: 0; width: 100%; height: 100vh; height: 100dvh;
+    background: #000; overflow: hidden; }
+  /* 相册式横向轨道：每个画板一个 .page，相邻页真实排在两侧，拖动时露出边缘 */
+  #track { position: absolute; top: 0; left: 0; height: 100%;
+    display: flex; gap: 20px; will-change: transform; }
+  /* touch-action: pan-y = 纵向平移交给浏览器原生滚动，横向手势留给 JS（相册拖动）。
+     没有这一行时，iOS/微信里手指略带纵向分量就会先触发原生手势，
+     JS 收不到完整 touchmove 序列——真机上"不跟手/时灵时不灵"的典型根源。
+     超宽画板需要横向原生滚动，JS 会按需把当前页改回 auto */
+  #stage { touch-action: pan-y; }
+  .page { position: relative; height: 100%; flex: 0 0 auto;
+    overflow: auto; -webkit-overflow-scrolling: touch; background: #000;
+    touch-action: pan-y; }
+  .artwrap { display: block; background: #fff;
+    box-shadow: 0 0 40px rgba(0,0,0,.6);
+    margin: 0 auto; max-width: none; max-height: none;
+    transition: opacity .15s ease; }
+  .artwrap img { display: block; width: 100%; }
+  .page .plabel { position: absolute; top: 50%; left: 0; right: 0; transform: translateY(-50%);
+    text-align: center; color: #8e8e93; font-size: 14px; padding: 0 16px; }
+  /* 图片彻底加载失败时的兜底界面：绝不留在一片纯黑上，给画板名+重试按钮 */
+  .pretry { text-align: center; color: #8e8e93; font-size: 14px;
+    padding: 24px 16px; margin-top: 42vh; }
+  .pretry .t { font-size: 15px; color: #c7c7cc; margin-bottom: 14px; }
+  .pretry .s { display: inline-block; padding: 9px 26px;
+    border: 1px solid #3a3a3c; border-radius: 20px; color: #fff; font-size: 13px; }
+  /* 加载动画：首张高清图到位前全屏遮罩，到位即隐藏（不做模糊垫底，避免"先虚后清晰"）
+     z-index=3：压在画稿之上，但在右下角蓝色导航按钮(4)与侧边栏(5)之下——
+     加载中也能点按钮打开画板列表切换页面 */
+  #loading { position: fixed; inset: 0; z-index: 3; display: none;
+    background: #000; flex-direction: column; align-items: center; justify-content: center; }
+  #loading.on { display: flex; }
+  #loading .spinner { width: 38px; height: 38px; border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.22); border-top-color: #fff;
+    animation: spin .9s linear infinite; }
+  #loading .txt { margin-top: 14px; font-size: 13px; color: #9a9a9e; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* 断连遮罩：轮询连续失败（Sketch 重启换端口/电脑锁屏休眠）时显示，
+     绝不停留在一片黑屏上让人以为页面挂了 */
+  #offline { position: fixed; inset: 0; z-index: 8; display: none;
+    background: #000; flex-direction: column; align-items: center; justify-content: center; }
+  #offline.on { display: flex; }
+  #offline .t { font-size: 16px; color: #fff; }
+  #offline .s { font-size: 13px; color: #8e8e93; margin: 10px 0 24px;
+    text-align: center; padding: 0 30px; line-height: 1.7; }
+  #offline .retry { padding: 10px 36px; border: 1px solid #3a3a3c; border-radius: 22px;
+    color: #fff; font-size: 14px; }
+  #tip { position: fixed; bottom: calc(12px + env(safe-area-inset-bottom));
+    left: calc(12px + env(safe-area-inset-left)); right: 66px; text-align: center;
+    font-size: 14px; color: #ffffff; padding: 4px 8px; z-index: 3;
+    background: rgba(0,0,0,.6); border-radius: 12px; }
+  #zoomtip { position: fixed; top: calc(10px + env(safe-area-inset-top));
+    right: calc(12px + env(safe-area-inset-right)); z-index: 6; display: none;
+    font-size: 12px; color: #fff; background: rgba(0,122,255,.92);
+    padding: 3px 9px; border-radius: 12px; }
+  /* 滑到第一页/最后一页还继续滑时的边界提示 */
+  #edgetip { position: fixed; left: 50%; top: 50%; z-index: 7; pointer-events: none;
+    transform: translate(-50%, -50%) scale(.92); font-size: 14px; color: #fff;
+    background: rgba(0,0,0,.72); padding: 10px 20px; border-radius: 20px;
+    white-space: nowrap; opacity: 0; transition: opacity .2s ease, transform .2s ease; }
+  #edgetip.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  #toggle { position: fixed; right: calc(14px + env(safe-area-inset-right));
+    bottom: calc(18px + env(safe-area-inset-bottom)); z-index: 4;
+    width: 46px; height: 46px; border-radius: 50%; border: none;
+    background: rgba(0,122,255,.92); color: #fff; font-size: 20px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.4); cursor: pointer; }
+  /* 沉浸模式：默认把页面自身控件淡出，画稿独占整屏；轻点画面再唤出 */
+  #tip, #toggle { transition: opacity .25s ease; }
+  body.immersive #tip, body.immersive #toggle { opacity: 0; pointer-events: none; }
+  /* 切画板时只闪一下画板名（不唤出按钮），沉浸态也知道自己在哪一页 */
+  body.immersive #tip.flash { opacity: .92; }
+  #sidebar { position: fixed; inset: 0; z-index: 5; background: rgba(0,0,0,.9);
+    transform: translateX(100%); transition: transform .22s ease; }
+  #sidebar.open { transform: translateX(0); }
+  #sidebar .head { display:flex; align-items:center; justify-content:space-between;
+    padding: 14px 16px; font-size: 15px; border-bottom: 1px solid #333; position: sticky; top: 0;
+    background: rgba(0,0,0,.95); z-index: 1; }
+  #sidebar .close { background:none; border:none; color:#fff; font-size:22px; }
+  #grid { position:absolute; top:52px; left:0; right:0; bottom:0; overflow:auto;
+    padding: 10px; display: block;
+    -webkit-overflow-scrolling: touch; }
+  .cell { display:flex; flex-direction:row; align-items:center; gap:12px;
+    padding:6px 4px; border-bottom:1px solid #2a2a2c; }
+  .cell.active .thumb { border-color:#007aff; }
+  .cell .thumb { position:relative; width:100px; height:100px; flex:0 0 100px;
+    background:#2a2a2c; border-radius:8px; overflow:hidden; border:2px solid transparent; }
+  .cell .thumb img { position:absolute; top:0; left:0; width:100%; height:100%;
+    object-fit: cover; object-position: top center; display:block; background:#fff; }
+  .cell .name { flex:1; font-size:17px; line-height:1.45; color:#fff;
+    display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+  /* 每行右侧的保存图片按钮 */
+  .cell .dl { flex:0 0 38px; width:38px; height:38px; padding:0; margin-left:2px;
+    border:none; border-radius:50%; background:rgba(255,255,255,.16); color:#fff;
+    font-size:17px; line-height:38px; text-align:center; -webkit-appearance:none; }
+  .cell .dl:active { background:rgba(0,122,255,.9); }
+  /* 保存图片预览层：长按图片存相册 */
+  #saveview { position:fixed; inset:0; z-index:9; background:rgba(0,0,0,.97);
+    display:none; align-items:center; justify-content:center; flex-direction:column;
+    gap:14px; padding:20px; }
+  #saveview img { max-width:92%; max-height:76vh; background:#fff; border-radius:6px; }
+  #savetip { color:#fff; font-size:14px; text-align:center; line-height:1.8; }
+</style>
+</head>
+<body>
+<div id="tip">加载中…</div>
+<div id="zoomtip">100%</div>
+<div id="edgetip"></div>
+<div id="stage"><div id="track"></div></div>
+<div id="loading"><div class="spinner"></div><div class="txt">加载中…</div></div>
+<div id="offline">
+  <div class="t">预览连接已断开</div>
+  <div class="s">Sketch 可能已重启或电脑已休眠。<br>请在 Sketch 里重新开启预览，或点下面重试。</div>
+  <div class="retry" onclick="location.reload()">重新连接</div>
+</div>
+<button id="toggle" onclick="toggleSidebar()">☰</button>
+<div id="saveview" onclick="this.style.display='none'">
+  <img id="saveimg" alt="">
+  <div id="savetip">图片加载中…</div>
+</div>
+<div id="sidebar">
+  <div class="head"><span>切换画板</span>
+    <span style="display:flex;align-items:center;gap:6px;">
+      <button class="close" onclick="goFullscreen()" title="全屏预览" style="font-size:16px;">⛶</button>
+      <button class="close" onclick="toggleSidebar()">×</button>
+    </span>
+  </div>
+  <div id="grid"></div>
+</div>
+<script>
+  var device = null;
+  var boards = [];
+  var curId = null;
+  var lastTs = null;
+  var lastSeenBoardId = null;   // 仅当 Sketch 真正切换选中画板(state.boardId 变化)才跟随
+  var lastPageId = null;        // Sketch 当前页面：侧边栏只展示该页画板
+  var visibleBoards = [];       // 按当前页面过滤后的画板列表
+  var scale = 1, tx = 0, ty = 0;
+  var artScrollableX = false;   // 当前画板是否横向超出预览框（超出时横向滑动用于滚动而非切画板）
+  var zoomEl = null;
+  var gridKey = '';
+
+  // ---------- 相册式轨道 ----------
+  var isLan = (location.protocol !== 'https:');   // 内网(http)不弹加载动画；公网隧道(https)才弹
+  var GAP = 20;                 // 页间距（必须与 CSS #track 的 gap 一致，否则逐页累积偏移）
+  var pages = {};               // boardId -> { el, ts, lite, artwrap }
+  var dragDx = 0, dragging = false;
+
+  // ---------- 全屏 / 沉浸式 ----------
+  // 现实约束（重要）：iOS 的 Safari 和微信内置浏览器都不允许网页隐藏它自己的地址栏/顶栏，
+  // 因此"一键全屏"只有两条真正可行的路：
+  //   1) 安卓浏览器：Fullscreen API 可用，首次轻点画面即进入全屏（无地址栏/工具栏）；
+  //   2) iPhone：用「添加到主屏幕」从桌面图标打开（standalone 模式，无任何浏览器栏）。
+  // 其余情况我们只做两件事：画布高度=可见区域（dvh，不被底栏压住）、页面自身控件默认淡出（沉浸）。
+  var ua = navigator.userAgent || '';
+  var isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var isWeChat = /MicroMessenger/i.test(ua);
+  function isStandalone() {
+    try {
+      if (window.matchMedia && (matchMedia('(display-mode: standalone)').matches ||
+          matchMedia('(display-mode: fullscreen)').matches)) { return true; }
+    } catch (e) {}
+    return navigator.standalone === true;
+  }
+  var uiTimer = null;
+  function showUI(ms) {
+    document.body.classList.remove('immersive');
+    if (uiTimer) { clearTimeout(uiTimer); }
+    uiTimer = setTimeout(function () {
+      // 加载遮罩还在时不要淡出控件：这段时间用户需要底部按钮切画板
+      var l = document.getElementById('loading');
+      if (l && l.classList.contains('on')) { showUI(2000); return; }
+      document.body.classList.add('immersive');
+    }, ms || 2600);
+  }
+  function hideUI() {
+    if (uiTimer) { clearTimeout(uiTimer); }
+    document.body.classList.add('immersive');
+  }
+  // 沉浸态下切画板：只让画板名闪 1.6 秒，不把按钮一起唤出来
+  var flashTimer = null;
+  function flashTip() {
+    var tip = document.getElementById('tip');
+    if (!tip) { return; }
+    tip.classList.add('flash');
+    if (flashTimer) { clearTimeout(flashTimer); }
+    flashTimer = setTimeout(function () { tip.classList.remove('flash'); }, 1600);
+  }
+  // 边界提示：滑到第一页/最后一页还继续滑时短暂居中显示
+  var edgeTipTimer = null;
+  function showEdgeTip(msg) {
+    var el = document.getElementById('edgetip');
+    if (!el) { return; }
+    el.textContent = msg;
+    el.classList.add('show');
+    if (edgeTipTimer) { clearTimeout(edgeTipTimer); }
+    edgeTipTimer = setTimeout(function () { el.classList.remove('show'); }, 1300);
+  }
+  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+  function goFullscreen() {
+    // 侧边栏里的 ⛶：已全屏则退出，未全屏则进入（并把列表收起，让画稿独占屏幕）
+    var sb = document.getElementById('sidebar');
+    if (sb && sb.classList.contains('open')) { sb.classList.remove('open'); }
+    if (fsElement()) {
+      try {
+        var ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (ex) { ex.call(document); }
+      } catch (e0) {}
+      return;
+    }
+    var el = document.documentElement;
+    var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!fn) { return; }
+    try {
+      var p = fn.call(el);
+      if (p && p.catch) { p.catch(function () {}); }
+    } catch (e) {}
+  }
+  var fsAutoTried = false;
+  function tryFullscreenOnce() {
+    // 只在首次轻点时尝试一次；iOS/微信不支持，跳过（否则每次点击都白调一次）
+    if (fsAutoTried) { return; }
+    fsAutoTried = true;
+    if (fsElement() || isIOS || isWeChat) { return; }
+    goFullscreen();
+  }
+
+  // 页宽：webview 启动瞬间 clientWidth 可能是 0，取 0 会让页宽为 0 → 整屏黑。
+  // 加下限兜底，等真实布局完成后再由 relayoutTrack 校正。
+  function pageW() {
+    var w = st.clientWidth || window.innerWidth || 0;
+    if (w > 100) return w;
+    return Math.max(320, window.innerWidth || 320);
+  }
+  function pageOffset(i) { return i * (pageW() + GAP); }
+  // 把轨道定位到第 idx 页；animate=true 吸附动画，false 立即到位（含拖动跟随）
+  function positionTrack(idx, dragPx, animate) {
+    var tr = document.getElementById('track');
+    var x = -pageOffset(idx) + (dragPx || 0);
+    tr.style.transition = animate ? 'transform .24s ease' : 'none';
+    tr.style.transform = 'translateX(' + x + 'px)';
+    if (animate) { setTimeout(function () { tr.style.transition = 'none'; }, 260); }
+  }
+  // 拖动跟随用 rAF 节流：touchmove 触发频率高于屏幕刷新率，
+  // 直接每事件都设 transform 会造成布局抖动；合帧后每屏一次，跟手且不掉帧
+  var dragRaf = 0, dragPx = 0;
+  function carouselFollow(px) {
+    dragPx = px;
+    if (dragRaf) { return; }
+    dragRaf = requestAnimationFrame(function () {
+      dragRaf = 0;
+      if (mode === 'carousel') { positionTrack(domIdxOf(curId), dragPx, false); }
+    });
+  }
+  // 按 visibleBoards 顺序重排轨道上的页（已存在的页 appendChild 挪位即可）。
+  // 顺序没变就不动 DOM——appendChild 重排会让整条轨道（含超长高清图）重新布局，
+  // 每秒轮询都重排是滑动卡顿的主要来源之一
+  function orderTrack() {
+    var tr = document.getElementById('track');
+    var want = [];
+    visibleBoards.forEach(function (b) {
+      if (pages[b.id] && pages[b.id].el.parentNode === tr) { want.push(b.id); }
+    });
+    var kids = tr.children, same = (kids.length === want.length);
+    if (same) {
+      for (var i = 0; i < want.length; i++) {
+        if (kids[i].dataset.bid !== want[i]) { same = false; break; }
+      }
+    }
+    if (same) { return; }
+    want.forEach(function (id) { tr.appendChild(pages[id].el); });
+  }
+  // 超出上限的旧页淘汰（当前页与相邻页保留）
+  function trimPages(keepId) {
+    var ids = Object.keys(pages);
+    if (ids.length <= 5) return;
+    ids.forEach(function (id) {
+      if (id !== keepId && id !== curId) {
+        var i = visibleBoards.findIndex(function (b) { return b.id === id; });
+        if (i >= 0 && Math.abs(i - visibleBoards.findIndex(function (b) { return b.id === (keepId || curId); })) <= 1) return;
+        pages[id].el.remove(); delete pages[id];
+      }
+    });
+  }
+  function curPage() { return pages[curId] || null; }
+  function curArtEl() { var p = curPage(); return p ? p.artwrap : null; }
+
+  // ---------- 缩放/平移（作用于当前页画稿） ----------
+  function applyTransform() {
+    var art = curArtEl();
+    if (!art) return;
+    art.style.transition = 'none';
+    art.style.transformOrigin = 'center center';
+    art.style.transform = (scale === 1)
+      ? 'none'
+      : 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+    if (zoomEl) {
+      if (scale === 1) zoomEl.style.display = 'none';
+      else { zoomEl.style.display = 'block'; zoomEl.textContent = Math.round(scale * 100) + '%'; }
+    }
+  }
+  function setZoom(s, animate) {
+    scale = Math.max(1, Math.min(6, s));
+    if (scale <= 1.001) { scale = 1; tx = 0; ty = 0; }
+    var art = curArtEl();
+    if (!art) return;
+    art.style.transition = animate ? 'transform .18s ease' : 'none';
+    applyTransform();
+    if (animate) setTimeout(function () { art.style.transition = 'none'; }, 200);
+  }
+  function tdist(t) { return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY); }
+
+  var mode = null, pinchDist = 0, pinchScale = 1, lastX = 0, lastY = 0;
+  var lastTap = 0, lastTapX = 0, lastTapY = 0;
+  var swX = 0, swY = 0, swT = 0;   // 滑动起点（相册拖拽/速度判定）
+  var swAtLeft = false, swAtRight = false;  // 滑动起点时当前页是否已到横向边缘
+  var st = document.getElementById('stage');
+  function edgeState() {
+    var p = curPage();
+    if (!p) return { left: true, right: true };
+    var maxL = p.scrollWidth - p.clientWidth;
+    return { left: p.scrollLeft <= 2, right: maxL <= 2 || p.scrollLeft >= maxL - 2 };
+  }
+
+  st.addEventListener('touchstart', function (e) {
+    if (e.touches.length === 2) {
+      mode = 'pinch'; pinchDist = tdist(e.touches); pinchScale = scale;
+    } else if (e.touches.length === 1) {
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      swX = lastX; swY = lastY; swT = Date.now();
+      var es = edgeState(); swAtLeft = es.left; swAtRight = es.right;
+      mode = (scale > 1) ? 'pan' : 'pending';   // 轴向待首次位移判定
+    }
+  }, { passive: true });
+
+  st.addEventListener('touchmove', function (e) {
+    if (mode === 'pinch' && e.touches.length === 2) {
+      e.preventDefault();
+      setZoom(pinchScale * (tdist(e.touches) / pinchDist), false);
+      return;
+    }
+    if (mode === 'pan' && e.touches.length === 1) {
+      e.preventDefault();
+      tx += e.touches[0].clientX - lastX;
+      ty += e.touches[0].clientY - lastY;
+      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      applyTransform();
+      return;
+    }
+    if (mode === 'pending' && e.touches.length === 1) {
+      var dx = e.touches[0].clientX - swX, dy = e.touches[0].clientY - swY;
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+        // 横向：超宽画板未到边缘时让原生横向滚动接管，否则进入相册拖拽
+        var takeover = true;
+        if (artScrollableX) {
+          if (dx < 0) { takeover = swAtRight; } else { takeover = swAtLeft; }
+        }
+        if (takeover) {
+          mode = 'carousel';
+          // 拖动开始前把左右邻页建好（哪怕是缩略图占位页）并按序排进轨道：
+          // 否则拖动时侧面是空的，松手才瞬间补建+跳位——正是"不跟手、松手闪现"的来源
+          var cb = boardById(curId);
+          if (cb) { ensureNeighbors(cb, lastTs || Date.now(), idxOf(curId)); }
+          positionTrack(domIdxOf(curId), dx, false);
+          e.preventDefault(); carouselFollow(dx); return;
+        }
+      }
+      mode = 'scroll';   // 纵向：交给 .page 原生滚动
+    }
+    if (mode === 'scroll' && e.touches.length === 1) {
+      // 超宽画板：横向先滚内容；内容已滚到边缘还继续横滑 → 本手势内升级为相册切页。
+      // 不升级的话 iOS 原生橡皮筋会把内容反向弹回——"往左滑页面却从左往右出现"的来源之一
+      var sx = e.touches[0].clientX - swX, sy = e.touches[0].clientY - swY;
+      if (artScrollableX && Math.abs(sx) > 30 && Math.abs(sx) > Math.abs(sy) * 1.5) {
+        var es2 = edgeState();
+        if ((sx < 0 && es2.right) || (sx > 0 && es2.left)) {
+          swX = e.touches[0].clientX; swT = Date.now();   // 从边缘重新起步，位移不跳变
+          mode = 'carousel';
+          var cb2 = boardById(curId);
+          if (cb2) { ensureNeighbors(cb2, lastTs || Date.now(), idxOf(curId)); }
+          positionTrack(domIdxOf(curId), 0, false);
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+    if (mode === 'carousel' && e.touches.length === 1) {
+      e.preventDefault();
+      carouselFollow(e.touches[0].clientX - swX);
+    }
+  }, { passive: false });
+
+  function idxOf(id) {
+    for (var i = 0; i < visibleBoards.length; i++) if (visibleBoards[i].id === id) return i;
+    return -1;
+  }
+  // 页元素在轨道里的真实 DOM 序号。轨道只装"已构建"的页（通常=当前±1），
+  // 和 visibleBoards 序号是两回事——直接选中/跳转第 6 块画板时，
+  // 按 6 屏位移而轨道里只有 3 页，视口就停在没有任何内容的区域=纯黑屏（A03/A04 黑屏根因）
+  function domIdxOf(id) {
+    var el = pages[id] && pages[id].el;
+    var tr = document.getElementById('track');
+    if (!el || el.parentNode !== tr) { return 0; }
+    var kids = tr.children;
+    for (var i = 0; i < kids.length; i++) { if (kids[i] === el) { return i; } }
+    return 0;
+  }
+  st.addEventListener('touchend', function (e) {
+    if (e.touches.length > 0) {
+      if (e.touches.length === 1 && mode === 'pinch') {
+        mode = 'pan'; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      }
+      return;
+    }
+    if (mode === 'pinch') { if (scale <= 1.001) setZoom(1, true); lastTap = 0; mode = null; return; }
+    var x = e.changedTouches[0].clientX, y = e.changedTouches[0].clientY;
+    var now = Date.now();
+    if (mode === 'carousel') {
+      dragging = false;
+      // 1) flush rAF：把 rAF 队列里还没渲染的最后一帧同步落盘。
+      //    不 flush 的话，快速滑动松手时动画起点落后好几帧，
+      //    页面会"跳"到终点——看起来就是瞬切/方向不对。
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      positionTrack(domIdxOf(curId), dragPx, false);
+      // 2) 拖动期间被推迟的重布局（旋屏/工具栏收放）此刻补做，再按最新页宽判定
+      if (pendingRelayout) { pendingRelayout = false; relayoutTrack(); }
+      var dx = x - swX, dt = Math.max(1, now - swT);
+      var idx = idxOf(curId);
+      var flick = Math.abs(dx) / dt > 0.35;                       // 快甩（0.35：轻扫也能切）
+      var far = Math.abs(dx) > pageW() * 0.15;                    // 拖过 15% 宽
+      var dir = dx < 0 ? 1 : -1;
+      var ni = idx + (Math.abs(dx) > 20 && (flick || far) ? dir : 0);
+      mode = null;   // 先清状态再切/弹，吸附动画才不会被"拖动中"保护拦掉
+      if (idx < 0 || ni < 0 || ni >= visibleBoards.length || ni === idx) {
+        // 到边界还继续滑（有明确滑动意图且目标越界）→ 提示，避免误以为卡死
+        if ((ni < 0 || ni >= visibleBoards.length) && visibleBoards.length > 1) {
+          showEdgeTip(ni < 0 ? '已经是第一页了' : '已经是最后一页了');
+        }
+        positionTrack(domIdxOf(curId), 0, true);                    // 回弹
+      } else {
+        var nb = visibleBoards[ni];
+        var fromX = -pageOffset(domIdxOf(curId)) + dragPx;          // flush 后的渲染位置
+        showBoard(nb);
+        // 方向强制：吸附动画移动方向必须与手势一致（左滑→轨道继续向左）。
+        // 轨道结构异常导致目标在反方向时，宁可无动画直接到位，
+        // 也绝不出现"往左滑页面却从左往右出现"的反向观感
+        var toX = -pageOffset(domIdxOf(nb.id));
+        if ((dx < 0 && toX > fromX) || (dx > 0 && toX < fromX)) {
+          positionTrack(domIdxOf(nb.id), 0, false);
+        }
+      }
+      lastTap = 0; return;
+    }
+    var wasTap = (mode === 'pending');   // 没有产生位移 = 纯轻点
+    if (now - lastTap < 300 && Math.abs(x - lastTapX) < 25 && Math.abs(y - lastTapY) < 25) {
+      if (scale > 1) setZoom(1, true); else setZoom(2.5, true);
+      lastTap = 0; mode = null; return;
+    }
+    lastTap = now; lastTapX = x; lastTapY = y;
+    mode = null;
+    // 轻点画面：沉浸态下唤出控件并尝试进全屏；控件显示中则收起，让画稿独占屏幕
+    if (wasTap) {
+      if (document.body.classList.contains('immersive')) { showUI(2800); tryFullscreenOnce(); }
+      else { hideUI(); }
+    }
+  }, { passive: true });
+
+  // ---------- 显示画板（纯跟随 + 侧边栏主动选择） ----------
+  function boardById(id) {
+    for (var i = 0; i < boards.length; i++) if (boards[i].id === id) return boards[i];
+    return null;
+  }
+  function inVisible(id) {
+    for (var i = 0; i < visibleBoards.length; i++) if (visibleBoards[i].id === id) return true;
+    return false;
+  }
+  // 按当前页面过滤画板列表（页面未知或该页无导出画板时回退显示全部）
+  function setVisibleBoards(pageId, force) {
+    var list = boards;
+    if (pageId) {
+      var m = [];
+      for (var i = 0; i < boards.length; i++) {
+        if (boards[i].pageId === pageId) { m.push(boards[i]); }
+      }
+      if (m.length) { list = m; }
+    }
+    visibleBoards = list;
+    buildSidebar(force);
+  }
+
+  // ---------- 无感预加载 ----------
+  // 主图已在缓存时切换是瞬间的；缓存未命中才需下载。这里在显示当前画板时，
+  // 后台把相邻画板主图提前下载进浏览器缓存，滑动切换时直接命中、无感。
+  var preloaded = {};   // id|ts -> true，避免重复创建 Image
+  var loadedFirst = {}; // 首图URL -> true：已成功加载过（含预载完成）。切回已看画板不再弹加载动画
+  function preloadBoard(b) {
+    if (!b) return;
+    var ts = lastTs || Date.now();
+    var key = b.id + '|' + ts;
+    if (preloaded[key]) return;
+    preloaded[key] = 1;
+    // 长图只预载第一段（首屏够用），整段预载其余的会抢当前画板带宽
+    var url = (b.slices > 1)
+      ? './images/' + encodeURIComponent(b.id) + '.s0.jpg?v=' + ts
+      : './images/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+    var im = new Image();
+    im.onload = function () {
+      loadedFirst[url] = true;
+      // 相邻页若还是占位页且首图已缓存：静默升级为完整内容，拖动时边缘直接看到设计稿
+      var rec = pages[b.id];
+      if (rec && rec.lite) { buildPageContent(rec, boardById(b.id), lastTs || Date.now()); rec.lite = false; }
+    };
+    im.src = url;
+    im.onerror = function () {
+      // jpg 缺失时后台补压 png，稍后再试一次
+      var im2 = new Image();
+      im2.src = './images/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+    };
+  }
+  function indexOfBoard(b) {
+    for (var i = 0; i < visibleBoards.length; i++) if (visibleBoards[i].id === b.id) return i;
+    return -1;
+  }
+  function preloadAround(b) {
+    var idx = indexOfBoard(b);
+    if (idx < 0) return;
+    // 第一级：立即预加载紧邻 ±1（滑动最可能去的方向），只 2 张不抢当前图带宽
+    if (idx - 1 >= 0) preloadBoard(visibleBoards[idx - 1]);
+    if (idx + 1 < visibleBoards.length) preloadBoard(visibleBoards[idx + 1]);
+    // 第二级：等主图加载完、浏览器空闲后，再串行补 ±2/±3，覆盖连滑场景
+    setTimeout(function () {
+      var order = [2, -2, 3, -3];
+      for (var k = 0; k < order.length; k++) {
+        var j = idx + order[k];
+        if (j >= 0 && j < visibleBoards.length) preloadBoard(visibleBoards[j]);
+      }
+    }, 600);
+  }
+
+  // ---------- 页构建（相册轨道的每一页） ----------
+  // 占位页(lite)：缩略图+画板名，拖动时边缘可见；首图进缓存后静默升级为完整内容
+  function buildPageShell(b, ts) {
+    var el = document.createElement('div');
+    el.className = 'page';
+    el.dataset.bid = b.id;
+    el.style.width = pageW() + 'px';
+    var lab = document.createElement('div');
+    lab.className = 'plabel';
+    var th = document.createElement('img');
+    th.style.cssText = 'width:52%;opacity:.45;display:block;margin:0 auto;';
+    th.onerror = function () { th.style.display = 'none'; };
+    th.src = '/thumbs/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+    lab.appendChild(th);
+    var nm = document.createElement('div');
+    nm.textContent = b.name;
+    nm.style.marginTop = '10px';
+    lab.appendChild(nm);
+    el.appendChild(lab);
+    document.getElementById('track').appendChild(el);
+    return { el: el, ts: ts, lite: true, artwrap: null, lab: lab };
+  }
+
+  // 把占位页升级为完整内容（或内容更新时重建）：切片/整图逻辑 + 回退链
+  function buildPageContent(rec, b, ts) {
+    // 重建前记住滚动位置：设计稿更新时不能把用户正在看的位置弹回顶部
+    var keepTop = rec.el.scrollTop || 0;
+    var keepLeft = rec.el.scrollLeft || 0;
+    function restoreScroll() {
+      try { rec.el.scrollTop = keepTop; rec.el.scrollLeft = keepLeft; } catch (e) {}
+    }
+    var art = rec.el.querySelector('.artwrap');
+    if (!art) {
+      art = document.createElement('div');
+      art.className = 'artwrap';
+      if (rec.lab) { rec.lab.remove(); rec.lab = null; }
+      rec.el.appendChild(art);
+    }
+    rec.artwrap = art;
+    art.innerHTML = '';
+    rec.ts = ts;
+    // 清掉上次失败留下的重试提示
+    var oldRetry = rec.el.querySelector('.pretry');
+    if (oldRetry) { oldRetry.remove(); }
+    var imgId = encodeURIComponent(b.id);
+    var firstUrl = (b.slices > 1)
+      ? './images/' + imgId + '.s0.jpg?v=' + ts
+      : './images/' + imgId + '.jpg?v=' + ts;
+    var loadEl = document.getElementById('loading');
+    function hideLoading() { if (loadEl) { loadEl.classList.remove('on'); } }
+    function restoreLater() {
+      restoreScroll();
+      if (window.requestAnimationFrame) requestAnimationFrame(restoreScroll);
+      setTimeout(restoreScroll, 120);
+    }
+    // 彻底失败兜底：显示画板名+重试按钮（纯黑/纯白的"什么都没有"就是这里缺兜底造成的）
+    function failUI() {
+      var old = rec.el.querySelector('.pretry');
+      if (old) { old.remove(); }
+      var box = document.createElement('div');
+      box.className = 'pretry';
+      var t = document.createElement('div');
+      t.className = 't'; t.textContent = b.name + ' 内容加载失败';
+      var s = document.createElement('div');
+      s.className = 's'; s.textContent = '轻点重试';
+      s.onclick = function () {
+        if (rec.el.parentNode) { delete preloaded[b.id + '|' + ts]; buildPageContent(rec, b, ts); }
+      };
+      box.appendChild(t); box.appendChild(s);
+      rec.el.appendChild(box);
+    }
+    function pngFallback() {
+      var im = document.createElement('img');
+      im.onload = function () { hideLoading(); restoreLater(); };
+      im.onerror = function () { im.style.display = 'none'; hideLoading(); failUI(); };
+      im.src = './images/' + imgId + '.jpg?v=' + ts;
+      art.appendChild(im);
+    }
+    var first;
+    if (b.slices > 1) {
+      for (var si = 0; si < b.slices; si++) {
+        var sim = document.createElement('img');
+        sim.dataset.s = si;
+        // 首段之外的切片懒解码：滑动/拖动时相邻页只需首屏可见内容，
+        // 提前解码整条超长图是 iOS 微信掉帧的主因（不支持 lazy 的内核自动回退立即加载）
+        if (si > 0 && 'loading' in sim) { sim.loading = 'lazy'; }
+        // 非首段切片请求时可能尚未压完（服务端 404）：同样短间隔重试直到压完，
+        // 且重试期间隐藏破图占位符——不能给用户留下裂图/白块
+        sim.onerror = function () {
+          var el2 = this;
+          var tries = (+el2.dataset.tries || 0) + 1;
+          el2.dataset.tries = String(tries);
+          el2.style.visibility = 'hidden';
+          var segUrl = './images/' + imgId + '.s' + el2.dataset.s + '.jpg?v=' + ts;
+          if (tries <= 40 && rec.el.parentNode) {
+            var delay = (tries <= 12) ? (400 + tries * 120) : 5000;
+            setTimeout(function () {
+              if (rec.el.parentNode) { el2.src = segUrl + '&r=' + tries; }
+            }, delay);
+          }
+        };
+        sim.onload = function () { this.style.visibility = ''; };
+        art.appendChild(sim);
+      }
+      var ims = art.querySelectorAll('img');
+      first = ims[0];
+      // 首段未就绪（压缩排队中）：不再回退"整张原始大图"——超长稿整图(如 1125×20000)在
+      // iOS/微信内核里解码会直接失败，表现就是整屏黑。改为短间隔重试首段（服务端压完即命中）。
+      first.onerror = function () {
+        var tries = (+first.dataset.tries || 0) + 1;
+        first.dataset.tries = String(tries);
+        // 前 12 次快速重试（几百毫秒级，等切片压完），之后放慢到 5s 一次继续等，
+        // 不要直接放弃——放弃后页面就剩一片白/黑，用户以为挂了
+        if (tries <= 40 && rec.el.parentNode) {
+          var delay = (tries <= 12) ? (400 + tries * 120) : 5000;
+          setTimeout(function () {
+            if (rec.el.parentNode) { first.src = firstUrl + '&r=' + tries; }
+          }, delay);
+        } else {
+          first.style.display = 'none';
+          hideLoading();
+          failUI();
+        }
+      };
+      first.onload = function () {
+        loadedFirst[firstUrl] = true;
+        hideLoading();
+        restoreLater();
+        for (var i = 1; i < ims.length; i++) {
+          if (!ims[i].src) { ims[i].src = './images/' + imgId + '.s' + i + '.jpg?v=' + ts; }
+        }
+        preloadAround(b);
+      };
+      first.src = firstUrl;
+    } else {
+      first = document.createElement('img');
+      first.onerror = function () {
+        if (first.dataset.fb !== '1') {
+          first.dataset.fb = '1';
+          first.onerror = pngFallback;
+          first.src = './images/' + imgId + '.jpg?v=' + ts;
+        } else { first.style.display = 'none'; hideLoading(); failUI(); }
+      };
+      first.onload = function () { loadedFirst[first.src] = true; hideLoading(); restoreLater(); preloadAround(b); };
+      first.src = firstUrl;
+      art.appendChild(first);
+    }
+    // 加载动画只在公网（https 隧道）且首图未缓存时出现；内网直接呈现
+    if (!isLan && !loadedFirst[firstUrl] && loadEl) { loadEl.classList.add('on'); }
+    else { hideLoading(); }
+    restoreLater();
+  }
+
+  // 相邻页预建：拖动时能看到上一张/下一张的边缘
+  function ensureNeighbors(b, ts, idx) {
+    [idx - 1, idx + 1].forEach(function (j) {
+      if (j < 0 || j >= visibleBoards.length) return;
+      var nb = visibleBoards[j];
+      if (pages[nb.id]) return;
+      var nfUrl = (nb.slices > 1)
+        ? './images/' + encodeURIComponent(nb.id) + '.s0.jpg?v=' + ts
+        : './images/' + encodeURIComponent(nb.id) + '.jpg?v=' + ts;
+      var rec = buildPageShell(nb, ts);
+      pages[nb.id] = rec;
+      if (loadedFirst[nfUrl]) {
+        buildPageContent(rec, nb, ts);   // 首图已缓存：直接完整内容
+        rec.lite = false;
+      }
+      // 未缓存则保持占位页；preloadBoard 载入完成后会静默升级
+    });
+    orderTrack();
+  }
+
+  // ---------- 显示画板（相册轨道 + 侧边栏 + Sketch 联动统一入口） ----------
+  function showBoard(b) {
+    if (!b) return;
+    var prevId = curId;
+    var switched = (b.id !== curId);
+    if (switched) {
+      curId = b.id;
+      if (scale !== 1) { scale = 1; tx = 0; ty = 0; }
+    }
+    var ts = lastTs || Date.now();
+    var rec = pages[b.id];
+    if (!rec) { rec = buildPageShell(b, ts); pages[b.id] = rec; }
+    // 重建时机：首次 / 占位升级 / 设计稿更新。ts 不变时绝不重建——
+    // 否则每秒重建会把用户滑到的位置弹回顶部（页面复位 bug 的根因）
+    if (rec.lite || rec.ts !== ts || !rec.artwrap) {
+      try { buildPageContent(rec, b, ts); } catch (e1) {}
+      rec.lite = false;
+    }
+    // 兜底：内容层异常缺失时整页重建，绝不停留在纯黑空页
+    if (!rec.artwrap || !rec.artwrap.parentNode) {
+      try { rec.el.remove(); } catch (e2) {}
+      delete pages[b.id];
+      rec = buildPageShell(b, ts);
+      pages[b.id] = rec;
+      try { buildPageContent(rec, b, ts); } catch (e3) {}
+      rec.lite = false;
+    }
+    if (!rec.artwrap) return;
+    // 页尺寸与画稿尺寸
+    rec.el.style.width = pageW() + 'px';
+    var art = rec.artwrap;
+    // 倍率：面板明确选了 2/3 倍率时按 displayW 展示真实大小；auto 按原始宽度
+    var artW = (b.designScale && b.designScale > 1 && b.displayW) ? b.displayW : (b.w || b.displayW);
+    // 宽度取不到时兜底为页宽：宽度 0 的画稿层 = 整屏纯黑（曾出现的"黑屏"形态之一）
+    if (!(artW > 0)) { artW = pageW(); }
+    art.style.width = artW + 'px';
+    artScrollableX = artW > pageW() + 1;
+    // 超宽画板：横向原生滚动接管（先滚内容、到边缘才切页）；普通画板：横向手势全归 JS
+    try { rec.el.style.touchAction = artScrollableX ? 'auto' : 'pan-y'; } catch (eTA) {}
+    art.style.marginLeft = artScrollableX ? '0' : 'auto';
+    art.style.marginRight = artScrollableX ? '0' : 'auto';
+    if (b.w && b.h) { art.style.height = Math.round(b.h * artW / b.w) + 'px'; }
+    else { art.style.height = 'auto'; }
+    // 拖动进行中（含每秒轮询恰好撞上拖动）：只更新数据，不动轨道、不建页、
+    // 不淘汰页——这些都会强制大图重新布局/解码，是滑动掉帧的直接来源
+    if (mode !== 'carousel') {
+      var idx = idxOf(b.id);          // 列表序号：给 ensureNeighbors 找相邻画板用
+      // 次序很重要：先建邻页 → 再排序 → 再淘汰 → 最后定位。
+      // 定位必须发生在轨道结构稳定之后，否则 DOM 序号又变、位移错位（黑屏/白屏一闪）
+      ensureNeighbors(b, ts, idx);
+      orderTrack();
+      trimPages(b.id);
+      // 近邻切换（滑动吸附/点选相邻页）带动画；远距跳转（侧边栏/Sketch 联动跨多页）
+      // 直接到位——带动画会横穿几个未构建页的黑区，观感就是"闪现、方向错乱"
+      var dIdx = domIdxOf(b.id);
+      var animate = switched && Math.abs(dIdx - domIdxOf(prevId)) <= 1;
+      positionTrack(dIdx, 0, animate);   // DOM 序号：轨道真实位移
+    }
+    var tip = document.getElementById('tip');
+    tip.textContent = b.name;
+    if (switched) { flashTip(); }
+    markActive();
+  }
+
+  function toggleSidebar() {
+    var open = document.getElementById('sidebar').classList.toggle('open');
+    if (open) {
+      // 列表打开时保持控件可见，关掉再由定时器淡出
+      document.body.classList.remove('immersive');
+      if (uiTimer) { clearTimeout(uiTimer); }
+    } else { showUI(2600); }
+  }
+
+  // 缩略图懒加载
+  var lazyObserver = ('IntersectionObserver' in window)
+    ? new IntersectionObserver(function (entries) {
+        entries.forEach(function (en) {
+          if (en.isIntersecting) {
+            var img = en.target;
+            if (img.dataset.src) { img.src = img.dataset.src; img.dataset.src = ''; }
+            lazyObserver.unobserve(img);
+          }
+        });
+      }, { root: document.getElementById('grid'), rootMargin: '200px' })
+    : null;
+
+  // 侧边栏仅在结构变化(增删/改名/数量)时重建，避免每帧重绘几十张
+  function buildSidebar(force) {
+    var key = visibleBoards.map(function (b) { return b.id + '|' + b.name; }).join('#');
+    if (!force && key === gridKey) return;
+    gridKey = key;
+    var g = document.getElementById('grid');
+    g.innerHTML = '';
+    if (lazyObserver) lazyObserver.disconnect();
+    var ts = lastTs || Date.now();
+    visibleBoards.forEach(function (b, i) {
+      var c = document.createElement('div');
+      c.className = 'cell' + (b.id === curId ? ' active' : '');
+      c.dataset.id = b.id;
+      c.onclick = function () { showBoard(b); toggleSidebar(); };
+      var img = document.createElement('img');
+      img.dataset.src = '/thumbs/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+      // 缩略图缺失时回退原图，保证总能看到
+      img.onerror = function () {
+        if (!img.dataset.fallback) {
+          img.dataset.fallback = '1';
+          img.src = './images/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+        } else { img.style.opacity = .25; }
+      };
+      if (!lazyObserver) img.src = img.dataset.src;
+      var th = document.createElement('div');
+      th.className = 'thumb';
+      th.appendChild(img);
+      var n = document.createElement('div');
+      n.className = 'name'; n.textContent = b.name;
+      var dl = document.createElement('button');
+      dl.className = 'dl'; dl.textContent = '⬇'; dl.title = '保存图片到相册';
+      dl.onclick = function (ev) { ev.stopPropagation(); saveBoard(b); };
+      c.appendChild(th); c.appendChild(n); c.appendChild(dl); g.appendChild(c);
+      if (lazyObserver) lazyObserver.observe(img);
+    });
+  }
+
+  function markActive() {
+    var cells = document.querySelectorAll('#grid .cell');
+    for (var i = 0; i < cells.length; i++) {
+      cells[i].classList.toggle('active', cells[i].dataset.id === curId);
+    }
+  }
+
+  // 保存图片到手机相册：弹大图层，长按即存（iOS/微信通用）。
+  // 优先原图 PNG（设计稿原样），加载失败回退 1400px 高清 JPG
+  function saveBoard(b) {
+    var ov = document.getElementById('saveview');
+    var img = document.getElementById('saveimg');
+    var tip = document.getElementById('savetip');
+    var ts = lastTs || Date.now();
+    var name = (b.name || 'design').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || 'design';
+    var jpgTries = 0;
+    img.onerror = function () {
+      if (!img.dataset.fallback) {
+        // png 失败 → 转 1400px 高清 jpg（可能刚导出还在压缩，带重试）
+        img.dataset.fallback = '1';
+        img.src = './images/' + encodeURIComponent(b.id) + '.jpg?r=' + (++jpgTries) + '&v=' + ts;
+        return;
+      }
+      if (jpgTries < 4) { setTimeout(function () { img.src = './images/' + encodeURIComponent(b.id) + '.jpg?r=' + (++jpgTries) + '&v=' + ts; }, 1500); return; }
+      tip.textContent = '图片加载失败，请稍后重试';
+    };
+    img.onload = function () {
+      tip.innerHTML = '「' + name.replace(/</g, '&lt;') + '」<b>长按图片 · 保存到手机相册</b><br><span style="color:#888">电脑端可右键另存 · 点击空白处关闭</span>';
+    };
+    img.dataset.fallback = '';
+    tip.textContent = '图片加载中…';
+    ov.style.display = 'flex';
+    img.src = './images/' + encodeURIComponent(b.id) + '.jpg?v=' + ts;
+  }
+
+  function availW() { return document.documentElement.clientWidth || window.innerWidth || 0; }
+  function availH() { return document.documentElement.clientHeight || window.innerHeight || 0; }
+  var lastDevSig = null;
+  function layoutDevice() {
+    var sg = document.getElementById('stage');
+    // 写入去重：iOS 上滑时浏览器工具栏收放会高频触发 resize/visualViewport resize，
+    // 重写 #stage 样式（即使值相同）会打断 .page 的原生滚动——上滑被复位到顶部的原因之一
+    var aw, ah, k, dw, dh, devSig;
+    if (!device) {
+      devSig = 'auto';
+    } else {
+      aw = availW(); ah = availH();
+      k = Math.min(1, (aw - 8) / device.w, (ah - 8) / device.h);
+      if (!(k > 0)) { k = 1; }
+      dw = Math.round(device.w * k); dh = Math.round(device.h * k);
+      devSig = device.w + 'x' + device.h + '|' + k.toFixed(4) + '|' +
+        Math.max(0, Math.round((aw - dw) / 2)) + '|' + Math.max(0, Math.round((ah - dh) / 2));
+    }
+    if (devSig === lastDevSig) { return; }
+    lastDevSig = devSig;
+    if (!device) {
+      // 自适应：满屏，高度交给 CSS 的 100dvh（自动跟随浏览器工具栏）
+      sg.style.width = ''; sg.style.height = '';
+      sg.style.left = '0'; sg.style.top = '0';
+      sg.style.right = 'auto'; sg.style.bottom = 'auto';
+      sg.style.transform = 'none'; sg.style.transformOrigin = '';
+    } else {
+      // 选机型：固定框居中。可见区域比机型矮时（浏览器工具栏占位）整体等比缩小，
+      // 保证整个机型框都能看到，而不是底部被工具栏挡掉一截。
+      sg.style.width = device.w + 'px';
+      sg.style.height = device.h + 'px';
+      sg.style.transformOrigin = '0 0';
+      sg.style.transform = (k < 1) ? 'scale(' + k + ')' : 'none';
+      sg.style.left = Math.max(0, Math.round((aw - dw) / 2)) + 'px';
+      sg.style.top = Math.max(0, Math.round((ah - dh) / 2)) + 'px';
+      sg.style.right = 'auto'; sg.style.bottom = 'auto';
+    }
+    relayoutTrack();
+  }
+  var pendingRelayout = false;
+  var lastRtW = -1;
+  // stage 尺寸变化后：所有页宽度重设 + 轨道重新定位。
+  // 拖动中绝不执行（会把拖到一半的轨道拉回基准、跟手失败），记为待办，松手后补做。
+  // 写入去重：iOS 工具栏收放会高频触发 resize，重写 .page 宽度/轨道 transform
+  //（即使值相同）会打断 .page 的原生滚动——上滑浏览被复位到顶部的原因之一
+  function relayoutTrack() {
+    if (mode === 'carousel') { pendingRelayout = true; return; }
+    pendingRelayout = false;
+    var idx = domIdxOf(curId);
+    var w = pageW();
+    var want = 'translateX(' + (-pageOffset(idx)) + 'px)';
+    var tr = document.getElementById('track');
+    if (w === lastRtW && tr.style.transform === want && tr.style.transition === 'none') { return; }
+    lastRtW = w;
+    Object.keys(pages).forEach(function (id) { pages[id].el.style.width = w + 'px'; });
+    positionTrack(idx, 0, false);
+  }
+  function applyDevice() {
+    var s = new URLSearchParams(location.search).get('device');
+    if (s && s.split('x').length === 2) {
+      var p = s.split('x');
+      var w = +p[0], h = +p[1];
+      if (w > 0 && h > 0) { device = { w: w, h: h }; }
+    }
+    layoutDevice();
+  }
+  window.addEventListener('resize', layoutDevice);
+
+  // ---------- 断连检测 ----------
+  // 轮询连续失败 ≥6 次（约 3~6 秒）判定服务不可达：显示断连遮罩 + 20 秒后自动重载。
+  // 没有 这层兜底时，旧页面连着已死的服务会永远停在黑屏（本次 A03/A04 黑屏的直接原因）
+  var netFails = 0, offlineShown = false, offlineReloadT = null;
+  function netOk() {
+    netFails = 0;
+    if (offlineShown) {
+      offlineShown = false;
+      var o = document.getElementById('offline');
+      if (o) { o.classList.remove('on'); }
+      if (offlineReloadT) { clearTimeout(offlineReloadT); offlineReloadT = null; }
+    }
+  }
+  function netFail() {
+    netFails++;
+    if (netFails >= 6 && !offlineShown) {
+      offlineShown = true;
+      document.getElementById('offline').classList.add('on');
+      offlineReloadT = setTimeout(function () { location.reload(); }, 20000);
+    }
+  }
+
+  // ---------- 轮询 ----------
+  var lastRefreshSig = null;
+  function refresh() {
+    fetch('./boards.json?t=' + Date.now()).then(function (r) { return r.json(); })
+      .then(function (data) {
+        netOk();
+        if (!data || !data.boards || !data.boards.length) {
+          document.getElementById('tip').textContent = '等待导出设计稿… 请在 Sketch 中打开有画板的文档';
+          return;
+        }
+        // 兜底过滤：旧版插件代码可能把编组/小控件图层混进画板列表（如 132x132 的
+        // "编组"、855x120 的"按钮"），在轮播里表现为空白杂页。真实手机稿高度必然
+        // ≥ 数百 pt，高度 <150 一律视为非画板条目丢弃（Sketch 侧过滤生效后此为双保险）
+        boards = data.boards.filter(function (b) { return (b.h || 0) >= 150; });
+        if (!boards.length) { boards = data.boards; } // 全被过滤时退回原始列表，避免空预览
+        lastTs = data.ts;
+        // 签名去重：Sketch 无任何变化（ts/页面/画板列表都没变）时绝不碰 DOM——
+        // showBoard 里的 positionTrack/trimPages 会重写轨道 transform 与轨道结构，
+        // iOS 上必打断 .page 的原生滚动：上滑浏览时每 2 秒被轮询打回顶部即此原因
+        var rSig = lastTs + '|' + lastPageId + '|' + boards.map(function (b) { return b.id; }).join(',');
+        if (mode !== 'carousel' && rSig !== lastRefreshSig) {
+          lastRefreshSig = rSig;
+          // 拖动/吸附动画期间绝不变更画板列表与当前页：此时 touchend 的 ni 按列表序号
+          // 取画板，列表突变（如 Sketch 文档有两个页面各一套同名画板）会让手机
+          // 切到轨道里任意位置的画板——切页动画方向随机、内容跳变
+          setVisibleBoards(lastPageId, false);
+          if (!inVisible(curId)) {
+            curId = visibleBoards.length ? visibleBoards[0].id : boards[0].id;
+          }
+          showBoard(boardById(curId));
+        }
+      }).catch(function () { netFail(); });
+  }
+
+  // 跟随 Sketch：页面切换→侧边栏只展示该页画板；画板选中变化→主图跟随
+  // （手机侧主动选的画板不会被覆盖）
+  function pollState() {
+    fetch('./state.json?t=' + Date.now()).then(function (r) { return r.json(); })
+      .then(function (stt) {
+        if (!stt || !boards.length) return;
+        var pageChanged = stt.pageId && stt.pageId !== lastPageId;
+        if (pageChanged && mode !== 'carousel') {
+          lastPageId = stt.pageId;
+          setVisibleBoards(lastPageId, true);
+        }
+        if (stt.boardId && stt.boardId !== lastSeenBoardId) {
+          // 首次同步：只记住 Sketch 当前选中画板，不跳转。
+          // 打开预览应从列表第一项（sketch 图层面板最上面）开始，而不是跳到
+          // Sketch 里恰好选中的那张——用户反馈"最下面成了第一个"即此原因。
+          // 之后 Sketch 里主动切换画板（boardId 再变化）仍会跟随。
+          var firstSync = (lastSeenBoardId === null);
+          lastSeenBoardId = stt.boardId;
+          var b = boardById(stt.boardId);
+          if (b && !firstSync && mode !== 'carousel') { showBoard(b); }
+        } else if (stt.boardId) {
+          lastSeenBoardId = stt.boardId;
+        }
+        // 切到新页面后当前画板不在该页：自动展示该页第一个画板
+        if (pageChanged && mode !== 'carousel' && !inVisible(curId) && visibleBoards.length) {
+          showBoard(visibleBoards[0]);
+        }
+      }).catch(function () { netFail(); });
+  }
+
+  // 画稿加载失败的提示已内建到每页回退链（占位/白底不卡黑屏），此处无需全局监听
+
+  // 视口变化（工具栏收起/展开、旋屏、进出全屏）：重排轨道。
+  // 页宽与轨道偏移若不一致，会出现"落在页间空隙"的纯黑屏，这里统一校正。
+  var relayoutT = null;
+  function scheduleRelayout() {
+    if (relayoutT) { clearTimeout(relayoutT); }
+    relayoutT = setTimeout(function () { relayoutT = null; layoutDevice(); }, 120);
+  }
+  window.addEventListener('resize', scheduleRelayout);
+  window.addEventListener('orientationchange', scheduleRelayout);
+  if (window.visualViewport) { window.visualViewport.addEventListener('resize', scheduleRelayout); }
+  document.addEventListener('fullscreenchange', scheduleRelayout);
+  document.addEventListener('webkitfullscreenchange', scheduleRelayout);
+
+  // 从微信/后台切回：iOS 可能回收大图解码数据导致内容区域空白，检测到异常就按缓存重建当前页
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') { return; }
+    scheduleRelayout();
+    var rec = curPage();
+    if (!rec || rec.lite || !rec.artwrap) { return; }
+    var ims = rec.artwrap.querySelectorAll('img');
+    var broken = false;
+    for (var i = 0; i < ims.length; i++) {
+      if (ims[i].src && ims[i].complete && ims[i].naturalWidth === 0) { broken = true; break; }
+    }
+    if (broken) { try { buildPageContent(rec, boardById(curId), rec.ts); } catch (e) {} }
+  });
+
+  zoomEl = document.getElementById('zoomtip');
+  applyDevice();
+  refresh();
+  showUI(3200);              // 首屏先把控件亮 3 秒，随后淡出进入沉浸
+  setInterval(refresh, 1000);
+  setInterval(pollState, 500);
+</script>
+</body>
+</html>
